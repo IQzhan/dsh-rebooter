@@ -3,9 +3,9 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  beginJob, desktopCreatedMarker, endJob, ensureStateDir, envForHost, envForOneShot, installPanelEntry, isWebListening,
-  isTokenizedWebUrl, killPid, launcherBody, launcherFileName, launcherNames, listenControl, lookOnPath, mergeLayout,
-  performAction, pidAlive, probeHttp, readJob, readLayout, readPanelPrefs, readPidFile, readWebUrl, requestStopFiles,
+  appendJobLog, batchSpawnArgs, beginJob, desktopCreatedMarker, endJob, ensureStateDir, envForHost, envForOneShot, gitClientBuildEnv, installPanelEntry, isWebListening,
+  isWindowsBatch, isTokenizedWebUrl, killPid, launcherBody, launcherFileName, launcherNames, listenControl, lookOnPath, mergeLayout,
+  performAction, pidAlive, probeHttp, quoteCmdArg, readJob, readLayout, readPanelPrefs, readPidFile, readWebUrl, requestStopFiles,
   resolveHome, sendControl, sleep, spawnProcess, startControlServer, statePaths, writePanelPrefs,
   writePidFile, writeText,
 } from './dsh-rebooter-runtime.js'
@@ -280,6 +280,28 @@ try {
   const deadline = Date.now() + 4000
   while (pidAlive(child.pid) && Date.now() < deadline) await sleep(50)
   check('SIGTERM reaps the child', pidAlive(child.pid), false)
+
+  check('quoteCmdArg quotes spaces', quoteCmdArg('hello world'), '"hello world"')
+  check('quoteCmdArg preserves clean tokens', quoteCmdArg('clean-token_1'), 'clean-token_1')
+  check('quoteCmdArg handles empty string', quoteCmdArg(''), '""')
+  check('isWindowsBatch detects batch files on win32', isWindowsBatch('test.cmd') && isWindowsBatch('test.bat'), process.platform === 'win32')
+  check('isWindowsBatch rejects non-batch files', isWindowsBatch('test.exe') || isWindowsBatch('test.js'), false)
+  const batchPlan = batchSpawnArgs('C:\\path with spaces\\tool.cmd', ['arg1', 'arg with spaces'])
+  check('batchSpawnArgs targets comspec', batchPlan.args.slice(0, 3), ['/d', '/s', '/c'])
+  check('batchSpawnArgs sets windowsVerbatimArguments', batchPlan.options.windowsVerbatimArguments, true)
+
+  if (process.platform === 'win32') {
+    const spaceDir = scratch('batch space dir')
+    const cmdPath = join(spaceDir, 'test tool.cmd')
+    writeFileSync(cmdPath, '@echo off\r\necho HELLO_%1_%2\r\n')
+    const batchProc = spawnProcess(cmdPath, ['ARG ONE', 'ARGTWO'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let batchOut = ''
+    batchProc.stdout.on('data', chunk => { batchOut += chunk })
+    await new Promise(resolve => batchProc.on('close', resolve))
+    check('batch file with spaces in path executes correctly', batchOut.trim(), 'HELLO_"ARG ONE"_ARGTWO')
+  } else {
+    check('batch file with spaces in path executes correctly (non-win32 skipped)', true, true)
+  }
   const runtimeSource = readFileSync(join(process.cwd(), 'dsh-rebooter-runtime.js'), 'utf8')
   check('stopping the service closes the page window',
     runtimeSource.includes('Always close the page window before tearing the host down')
@@ -306,6 +328,35 @@ try {
     && runtimeSource.includes('ensurePanelHttp')
     && runtimeSource.includes('refusing a second DSH host')
     && runtimeSource.includes('busy without a recorded pid'), true)
+
+  const sanitizedLayout = mergeLayout(paths, {
+    node: process.execPath,
+    args: ['bin.ts', 'web', '--help', '--no-open'],
+    execArgv: [],
+    cwd: home,
+    dshHome: home,
+  })
+  check('mergeLayout strips transient one-shot flags from args',
+    sanitizedLayout.args, ['bin.ts', 'web', '--no-open'])
+
+  writeText(paths.jobLog, '')
+  appendJobLog(paths, 'line-1')
+  appendJobLog(paths, 'line-2')
+  check('appendJobLog appends lines in order',
+    readFileSync(paths.jobLog, 'utf8'), 'line-1\nline-2\n')
+
+  check('supervisor keeps backoff on fast crashes and avoids churning already-adopted supervisors',
+    runtimeSource.includes('alreadyAdopted')
+    && runtimeSource.includes("'--adopted'")
+    && !runtimeSource.includes('childProc = await startHostProcess(paths, current)\n          generation = 0')
+    && runtimeSource.includes('pidAlive(pidFromFile)'), true)
+
+  const gitPkgDir = scratch('git-build-env-')
+  writeText(join(gitPkgDir, 'package.json'), JSON.stringify({ name: 'dsh-root', version: '0.2.3-alpha.3' }))
+  const injectedBuildEnv = gitClientBuildEnv(gitPkgDir, '841f76d3c51966375ebed9b25512ebce4ac02079', { PATH: '/usr/bin' })
+  check('gitClientBuildEnv injects DSH_CLIENT_VERSION and 7-char commit hash',
+    [injectedBuildEnv.DSH_CLIENT_VERSION, injectedBuildEnv.DSH_CLIENT_COMMIT_HASH],
+    ['0.2.3-alpha.3', '841f76d'])
 } finally {
   if (previousHome === undefined) delete process.env.DSH_HOME
   else process.env.DSH_HOME = previousHome

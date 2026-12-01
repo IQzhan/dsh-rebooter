@@ -1,9 +1,9 @@
 import {
   ALL_ACTIONS, MENU_ACTIONS, PLUGIN_NAME, STATE_DIR_NAME,
   availableActions, backoffDelay, captureLaunch, canonicalUrl, classifyHarness, controlPort,
-  dshUpdatePlan, gitClientBuildNeeded, gitPullBroughtCommits, isAction, isDshUpdateAction, isMenuAction, isPidAlive, isPluginUpdateAction,
+  dshUpdatePlan, gitClientBuildNeeded, gitPullBroughtCommits, isAction, isDshUpdateAction, isMenuAction, isOneShotArgv, isPidAlive, isPluginUpdateAction,
   panelPort, parseHost, parsePort, parseWebUrl, pluginUpdateArgs, shouldOpenUi,
-  shouldSkipStart, spawnArgv, withNoOpen,
+  shouldSkipStart, spawnArgv, stripOneShotFlags, withNoOpen,
 } from './dsh-rebooter-core.js'
 import { dirname } from 'node:path'
 
@@ -101,6 +101,16 @@ check('parseHost reads --host', parseHost(['--host', 'localhost']), 'localhost')
 
 check('withNoOpen is idempotent', withNoOpen(['web', '--no-open']), ['web', '--no-open'])
 check('withNoOpen appends when missing', withNoOpen(['web']), ['web', '--no-open'])
+check('isOneShotArgv detects --help and --version',
+  isOneShotArgv(['bin.ts', 'web', '--help']) && isOneShotArgv(['bin.ts', '-V']), true)
+check('isOneShotArgv ignores normal web flags',
+  isOneShotArgv(['bin.ts', 'web', '--no-open', '--port', '3080']), false)
+check('stripOneShotFlags drops transient flags',
+  stripOneShotFlags(['bin.ts', 'web', '--help', '--no-open', '-V']),
+  ['bin.ts', 'web', '--no-open'])
+check('spawnArgv heals poisoned one-shot flags from layout.args',
+  spawnArgv({ execArgv: ['--import', 'tsx/esm'], args: ['bin.ts', 'web', '--help', '--no-open'] }),
+  ['--import', 'tsx/esm', 'bin.ts', 'web', '--no-open'])
 
 check('plugin update replaces the web verb',
   pluginUpdateArgs(['apps/cli/src/bin.ts', 'web', '--no-open']),

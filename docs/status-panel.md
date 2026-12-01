@@ -53,7 +53,7 @@ Chinese summary: [`status-panel.zh.md`](status-panel.zh.md).
 | File | Role |
 | --- | --- |
 | `job.json` | Current or last job: `id`, `action`, `state` (`idle`/`busy`/`ok`/`error`), `message`, timestamps, `error`. |
-| `job.log` | Append-only UTF-8 lines for the active job (truncateded). Truncated when a new job starts. |
+| `job.log` | Append-only UTF-8 lines (`appendFileSync`) for the active job, truncated when a new job starts. `/api/log` returns only the bounded 64 KB tail (`readJobLogTail`). |
 | `panel.json` | Prefs: `autoOpen` (bool, default `false`), `openApp` (`null` \| absolute path). |
 
 `performAction` (and helpers it calls) is responsible for updating `job.*`.
@@ -99,10 +99,12 @@ Opening the panel for progress is automatic when those run.
 
 1. Always show a **status strip** (phase text + spinner when busy).
 2. Show the **log pane only while busy**, or when the last job ended in
-   `error` (until the next idle action). Idle success → log hidden.
-3. Log is read-only, auto-scroll, no input.
-4. Re-opening the panel mid-job restores the same strip + live log (SSE / poll
-   on the files). No manual refresh.
+   `error` (until the next idle action). Idle success → log hidden, and
+   the poll loop skips fetching `/api/log` when neither busy nor in error.
+3. Log is read-only, auto-scroll, no input; DOM updates are skipped when the
+   log tail hasn't changed (`renderedLog !== logTail`).
+4. Re-opening the panel mid-job restores the same strip + live log (non-overlapping
+   single-flight `tick()` poll on the files). No manual refresh.
 5. Plugin / DSH upgrades that fail mid-flight **roll back** to the pre-update
    state; `… and restart service` still tries to bring the host back up, with
    the failure kept on the status strip.
@@ -139,8 +141,8 @@ prints the generated path and the exact command to re-run.
 
 | Window | Shell |
 | --- | --- |
-| Status panel | Frameless. Custom title bar (minimize + close). Portable screen-delta drag — no Aero Snap, no cursor change. Appearance / locale from the profile `cordis.patch.yml` (legacy `settings.yaml` only if the patch is missing). Action buttons stay stable across polls so clicks are not swallowed. |
-| DSH page | Frameless; page content unchanged. Hover the top-right L (≈12px) to show power / min / max / close. Top blank band: drag window (Windows uses OS caption drag → Aero Snap; other platforms use the same screen-delta as the panel). Double-click that band posts the same `max` IPC as the maximize button. The max icon follows `shell.isMaximized()` only. Optional Win32 helper (`windows-caption-drag.cjs`) is loaded only for this window on Windows. |
+| Status panel | Frameless. Custom title bar (minimize + close). Portable screen-delta drag — no Aero Snap, no cursor change. Appearance / locale from the profile `cordis.patch.yml` (legacy `settings.yaml` only if the patch is missing). Action buttons stay stable across polls (`actionHoldName` / `actionHoldUntil` anti-flicker hold) and `/api/status` reads `layout.json` dynamically so clicks are never swallowed or shown stale state. |
+| DSH page | Frameless; page content unchanged. Hover the top-right L (≈12px) to show power / min / max / close. Top blank band: drag window (Windows uses OS caption drag → Aero Snap; other platforms use the same screen-delta as the panel). Double-click that band posts the same `max` IPC as the maximize button. The max icon follows `shell.isMaximized()` only. Optional Win32 helper (`windows-caption-drag.cjs`) is loaded only for this window on Windows. Before navigating, `openAppShell` exchanges tokenized URLs (`exchangeBrowserAuth`) for `HttpOnly` auth cookies and runs a one-shot `healAppAuthIfNeeded` recovery on `page-load-finished` if cookies were initially missing. |
 
 Close on either window hides that window only — it does not stop DSH or the panel HTTP process.
 

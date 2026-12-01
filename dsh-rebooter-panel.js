@@ -8,7 +8,7 @@
  */
 
 import http from 'node:http'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PROFILE, availableActions, captureLaunch, isAction, panelPort,
@@ -405,6 +405,10 @@ const COPY = {
   const bindPath = $('bindPath');
   let lastSnapshot = null;
   let logTail = '';
+  let renderedLog = '';
+  let ticking = false;
+  let actionHoldName = null;
+  let actionHoldUntil = 0;
 
   let lastFit = '';
   function fitWindow() {
@@ -474,14 +478,19 @@ const COPY = {
 
   function renderStatus(s) {
     const job = s.job || {};
-    const busy = job.state === 'busy' || pendingAction !== null;
+    if (job.state === 'busy') {
+      actionHoldName = null;
+      actionHoldUntil = 0;
+    }
+    const held = actionHoldName !== null && Date.now() < actionHoldUntil;
+    const busy = job.state === 'busy' || pendingAction !== null || held;
     const err = !busy && job.state === 'error';
     statusStrip.classList.toggle('running', s.running === true && !busy);
     statusStrip.classList.toggle('busy', busy);
     statusStrip.classList.toggle('error', err);
     let text = '';
     if (busy) {
-      const action = pendingAction || job.action;
+      const action = pendingAction || (held ? actionHoldName : null) || job.action;
       text = action ? labelFor(action, s.running === true) : t.working;
     } else if (err) {
       const detail = typeof job.error === 'string' ? job.error.trim() : '';
@@ -492,16 +501,21 @@ const COPY = {
     statusText.textContent = text;
     const showLog = busy || err;
     logPane.classList.toggle('visible', showLog);
-    if (showLog && logTail) {
+    if (showLog && logTail && renderedLog !== logTail) {
+      renderedLog = logTail;
       logPane.textContent = logTail;
       logPane.scrollTop = logPane.scrollHeight;
+    } else if (!showLog && renderedLog !== '') {
+      renderedLog = '';
+      logPane.textContent = '';
     }
   }
 
   let actionsSig = '';
   function renderActions(s) {
     const list = Array.isArray(s.actions) ? s.actions : [];
-    const busy = (s.job && s.job.state === 'busy') || pendingAction !== null;
+    const held = actionHoldName !== null && Date.now() < actionHoldUntil;
+    const busy = (s.job && s.job.state === 'busy') || pendingAction !== null || held;
     const sig = lang + '|' + (s.running === true ? '1' : '0') + '|' + (busy ? '1' : '0') + '|' + list.join(',');
     if (sig === actionsSig) {
       const buttons = actionsEl.querySelectorAll('button[data-action]');
@@ -574,9 +588,18 @@ const COPY = {
     if (lastSnapshot) renderActions(lastSnapshot);
     try {
       const { ok, status, data } = await postJson('/api/action', { action });
-      if (status === 409) statusText.textContent = t.busy;
-      else if (!ok && data && data.error) statusText.textContent = data.error;
+      if (ok) {
+        actionHoldName = action;
+        actionHoldUntil = Date.now() + 2500;
+      } else {
+        actionHoldName = null;
+        actionHoldUntil = 0;
+        if (status === 409) statusText.textContent = t.busy;
+        else if (data && data.error) statusText.textContent = data.error;
+      }
     } catch (error) {
+      actionHoldName = null;
+      actionHoldUntil = 0;
       statusText.textContent = error instanceof Error ? error.message : String(error);
     } finally {
       pendingAction = null;
@@ -587,11 +610,12 @@ const COPY = {
     try {
       const r = await fetch('/api/log');
       if (!r.ok) return;
-      const t = await r.text();
-      if (t !== logTail) {
-        logTail = t;
-        if (logPane.classList.contains('visible')) {
-          logPane.textContent = t;
+      const next = await r.text();
+      if (next !== logTail) {
+        logTail = next;
+        if (logPane.classList.contains('visible') && renderedLog !== next) {
+          renderedLog = next;
+          logPane.textContent = next;
           logPane.scrollTop = logPane.scrollHeight;
         }
       }
@@ -614,17 +638,24 @@ const COPY = {
   }
 
   async function tick() {
+    if (ticking) return;
+    ticking = true;
     try {
       const r = await fetch('/api/snapshot');
       if (!r.ok) return;
       lastSnapshot = await r.json();
       applyAppearance(lastSnapshot.appearance);
+      const jobState = lastSnapshot.job && lastSnapshot.job.state;
+      const held = actionHoldName !== null && Date.now() < actionHoldUntil;
+      const wantLog = jobState === 'busy' || jobState === 'error' || pendingAction !== null || held;
+      if (wantLog) await refreshLog();
       renderStatus(lastSnapshot);
       renderActions(lastSnapshot);
       renderPrefs(lastSnapshot);
-      await refreshLog();
       fitWindow();
-    } catch { /* ignore */ }
+    } catch { /* ignore */ } finally {
+      ticking = false;
+    }
   }
 
   function saveOpenApp(value) {
@@ -759,11 +790,36 @@ function panelHostAllowed(header, port) {
   return value === `127.0.0.1:${port}` || value === `localhost:${port}`
 }
 
+function readJobLogTail(path, maxBytes = 65536) {
+  if (!existsSync(path)) return ''
+  try {
+    const size = statSync(path).size
+    if (size <= 0) return ''
+    if (size <= maxBytes) return readFileSync(path, 'utf8')
+    const start = size - maxBytes
+    const buf = Buffer.allocUnsafe(maxBytes)
+    const fd = openSync(path, 'r')
+    let bytesRead = 0
+    try {
+      bytesRead = readSync(fd, buf, 0, maxBytes, start)
+    } finally {
+      closeSync(fd)
+    }
+    const text = buf.subarray(0, bytesRead).toString('utf8')
+    const firstNl = text.indexOf('\n')
+    const trimmed = firstNl >= 0 ? text.slice(firstNl + 1) : text
+    return `... (showing last ${Math.round(bytesRead / 1024)} KB) ...\n${trimmed}`
+  } catch {
+    return ''
+  }
+}
+
 function startPanelServer(paths, layout, options = {}) {
   let focusRequested = false
   const html = panelPageHtml()
   const host = DEFAULT_HOST
   const port = panelPort(Number(layout?.port) || DEFAULT_PORT)
+  const liveLayout = () => readLayout(paths) || layout
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${host}:${port}`)
@@ -774,19 +830,20 @@ function startPanelServer(paths, layout, options = {}) {
     }
 
     try {
+      const currentLayout = liveLayout()
       if (req.method === 'GET' && (path === '' || path === '/' || path === '/panel')) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
         res.end(html)
         return
       }
       if (req.method === 'GET' && path === '/api/snapshot') {
-        const snapshot = await buildSnapshot(paths, layout)
+        const snapshot = await buildSnapshot(paths, currentLayout)
         pushAppAppearance(snapshot.appearance)
         sendJson(res, 200, snapshot)
         return
       }
       if (req.method === 'GET' && path === '/api/log') {
-        const log = readText(paths.jobLog) ?? ''
+        const log = readJobLogTail(paths.jobLog)
         res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
         res.end(log)
         return
@@ -816,7 +873,7 @@ function startPanelServer(paths, layout, options = {}) {
       }
       if (req.method === 'POST' && path === '/api/desktop') {
         const cli = cliPathFromHost()
-        const installed = installPanelEntry(layout.node || process.execPath, cli, { forceDesktop: true })
+        const installed = installPanelEntry(currentLayout.node || process.execPath, cli, { forceDesktop: true })
         const shortcut = installed.find((item) => /[/\\]DSH Server\.(lnk|app|desktop)$/.test(item))
         if (!shortcut) {
           sendJson(res, 500, { ok: false, error: 'no Desktop folder found' })
@@ -828,11 +885,11 @@ function startPanelServer(paths, layout, options = {}) {
       if (req.method === 'POST' && path === '/api/open') {
         const prefs = readPanelPrefs(paths)
         if (prefs.openApp) {
-          const result = openDshUi(paths, layout)
+          const result = openDshUi(paths, currentLayout)
           sendJson(res, 200, result)
           return
         }
-        const target = readWebUrl(paths, layout)
+        const target = readWebUrl(paths, currentLayout)
         if (!target) {
           sendJson(res, 503, { ok: false, error: 'DSH URL is not ready yet' })
           return
@@ -873,9 +930,9 @@ function startPanelServer(paths, layout, options = {}) {
         }
         let target = typeof body?.url === 'string' && body.url.length > 0
           ? body.url
-          : readWebUrl(paths, layout)
+          : readWebUrl(paths, currentLayout)
         if (!target || !isTokenizedWebUrl(target)) {
-          target = readWebUrl(paths, layout)
+          target = readWebUrl(paths, currentLayout)
         }
         if (!target) {
           sendJson(res, 503, { ok: false, error: 'DSH URL is not ready yet' })
@@ -884,7 +941,9 @@ function startPanelServer(paths, layout, options = {}) {
         const force = body?.force !== false
         if (force) {
           closeAppWindow()
-          await sleep(200)
+          // WebView2 often keeps profile locks briefly after close; wait before
+          // rotating so the next open is less likely to reuse a poisoned tree.
+          await sleep(450)
           // Rotate WebView profile even when rm of the old tree fails (EPERM).
           resetAppWebViewData(paths)
         }
@@ -904,7 +963,7 @@ function startPanelServer(paths, layout, options = {}) {
           sendJson(res, 409, { ok: false, error: 'busy' })
           return
         }
-        runActionBackground(paths, layout, action)
+        runActionBackground(paths, currentLayout, action)
         sendJson(res, 202, { ok: true, accepted: true, action })
         return
       }
@@ -947,6 +1006,8 @@ function readPidFileSafe(path) {
 let frameHost = null
 let appHost = null
 let appOpening = null
+/** Prevents healAppAuthIfNeeded from looping on a hard auth failure. */
+let appAuthHealing = false
 
 function pushAppAppearance(appearance) {
   const webview = appHost?.webview
@@ -1802,18 +1863,35 @@ async function showAppWindowNow(url, paths, options = {}) {
   if (options.forceReload === true) {
     closeAppWindow()
   }
-  const session = await exchangeBrowserAuth(url)
+  let session = await exchangeBrowserAuth(url)
+  // Host may still be writing web.url after restart; one short retry avoids
+  // opening a cookie-less shell that cannot create/continue conversations.
+  if (session.cookies.length === 0 && isTokenizedWebUrl(url)) {
+    await sleep(250)
+    const fresh = readWebUrl(paths, readLayout(paths)) || url
+    session = await exchangeBrowserAuth(fresh)
+    if (session.cookies.length === 0) {
+      logSupervisor(paths, 'app auth exchange returned 0 cookies; will heal after load if needed')
+    }
+  }
   const existing = liveAppWindow()
   if (existing) {
     try {
       if (typeof existing.isMinimized === 'function' && existing.isMinimized()) existing.setMinimized(false)
       applyAuthCookies(appHost?.webview, session)
+      const loadTarget = session.cookies.length > 0
+        ? session.finalUrl
+        : (isTokenizedWebUrl(url) ? url : session.finalUrl)
       if (typeof appHost?.webview?.loadUrl === 'function') {
-        appHost.webview.loadUrl(session.finalUrl)
+        appHost.webview.loadUrl(loadTarget)
       }
       existing.show()
       existing.focus()
-      if (appHost) appHost.url = session.finalUrl
+      if (appHost) {
+        appHost.url = loadTarget
+        appHost.cookiesAtOpen = session.cookies.length
+        appHost.authHealAttempted = false
+      }
       pushAppAppearance(readUserAppearance(dirname(paths.root), readLayout(paths)?.profile))
       return true
     } catch (error) {
@@ -1902,11 +1980,48 @@ function applyAuthCookies(webview, session) {
   }
 }
 
+/**
+ * WebView2 sometimes paints a shell without the HttpOnly auth cookie (token hop
+ * fails, or host restarted while the profile stayed warm). Without that cookie
+ * every session/create and prompt returns 401 — looks like "cannot chat".
+ * Re-exchange in Node, inject, and reload once.
+ */
+async function healAppAuthIfNeeded(webview, paths) {
+  if (!webview || !appHost || appHost.authHealAttempted || appAuthHealing) return
+  if (Number(appHost.cookiesAtOpen) > 0) return
+  appHost.authHealAttempted = true
+  appAuthHealing = true
+  try {
+    const layout = readLayout(paths)
+    const tokenUrl = readWebUrl(paths, layout)
+    if (!tokenUrl || !isTokenizedWebUrl(tokenUrl)) {
+      logSupervisor(paths, 'app auth heal skipped: no tokenized web.url')
+      return
+    }
+    const session = await exchangeBrowserAuth(tokenUrl)
+    if (session.cookies.length === 0) {
+      logSupervisor(paths, 'app auth heal failed: exchange still returned 0 cookies')
+      return
+    }
+    applyAuthCookies(webview, session)
+    if (typeof webview.loadUrl === 'function') webview.loadUrl(session.finalUrl)
+    appHost.url = session.finalUrl
+    appHost.cookiesAtOpen = session.cookies.length
+    logSupervisor(paths, `app auth heal ok cookies=${session.cookies.length}`)
+  } catch (error) {
+    logSupervisor(paths, `app auth heal: ${error instanceof Error ? error.message : error}`)
+  } finally {
+    appAuthHealing = false
+  }
+}
+
 async function openAppShell(url, paths, attempt, session) {
   const auth = session && Array.isArray(session.cookies)
     ? session
     : await exchangeBrowserAuth(url)
-  const openUrlTarget = auth.finalUrl || url
+  const openUrlTarget = auth.cookies.length > 0
+    ? (auth.finalUrl || url)
+    : (isTokenizedWebUrl(url) ? url : (auth.finalUrl || url))
   const opened = await openShell(paths, {
     title: 'DSH',
     width: 1200,
@@ -1953,7 +2068,8 @@ async function openAppShell(url, paths, attempt, session) {
       setTimeout(() => {
         refreshMax()
         pushAppAppearance(readUserAppearance(dirname(paths.root), readLayout(paths)?.profile))
-      }, 40)
+        void healAppAuthIfNeeded(webview, paths)
+      }, 80)
     })
   }
   applyWindowIcon(shell, 'dsh')
@@ -1963,7 +2079,13 @@ async function openAppShell(url, paths, attempt, session) {
     try { shell.setMaximized(!current) } catch { /* host may refuse */ }
     refreshMax()
   }, { nativeDrag: true, onMaximizedChange: refreshMax })
-  appHost = { window: shell, webview, url: openUrlTarget }
+  appHost = {
+    window: shell,
+    webview,
+    url: openUrlTarget,
+    cookiesAtOpen: auth.cookies.length,
+    authHealAttempted: false,
+  }
   await pumpSharedApp(app, paths)
   try { shell.show(); shell.focus() } catch { /* already visible */ }
   logSupervisor(paths, `app window opened ${openUrlTarget} cookies=${auth.cookies.length}`)
@@ -2113,6 +2235,7 @@ export {
   buildSnapshot,
   ensurePanelVisible,
   panelPageHtml,
+  readJobLogTail,
   runPanel,
   startPanelServer,
   windowHostDied,

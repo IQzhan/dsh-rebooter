@@ -48,9 +48,9 @@ The picture above is that separate window, not a browser tab. Hover the top-righ
 
 The four menu items open from the power button on the page window's control bar. Clicking one posts `/api/dsh-rebooter/action`. Start and Update DSH are not in that menu.
 
-A detached Node supervisor keeps DSH alive after start: an unexpected host exit is relaunched until you `stop`. Starting the service no longer opens the browser unless **Open UI when the service starts** is checked in the panel (or you pass `--open`). Stopping the service also closes the page window. The window close button only closes that window.
+A detached Node supervisor keeps DSH alive after start: an unexpected host exit is relaunched until you `stop`, resetting crash backoff only after 30 s of sustained uptime. One-shot CLI calls (`--help`, `-h`, `--version`, `-V`, `--dump-config`) never overwrite `layout.json` or adopt the supervisor, and an already-adopted supervisor is not needlessly rotated on host restart. Starting the service no longer opens the browser unless **Open UI when the service starts** is checked in the panel (or you pass `--open`). Stopping the service also closes the page window. The window close button only closes that window.
 
-On Windows, a console-less host would flash a console on every short tool spawn. When this plugin starts the host, it prepends `windows-hide-child.cjs` to `NODE_OPTIONS` so Node's `windowsHide` defaults on for those children. A terminal `dsh web` does not get that inject.
+On Windows, a console-less host would flash a console on every short tool spawn. When this plugin starts the host, it prepends `windows-hide-child.cjs` to `NODE_OPTIONS` so Node's `windowsHide` defaults on for those children, and batch `.cmd`/`.bat` spawns quote arguments cleanly before handing off to `cmd.exe`. A terminal `dsh web` does not get that inject.
 
 ## Install
 
@@ -97,7 +97,7 @@ git pull && node build-rebooter.mjs
 
 Uninstall: `dsh plugin --profile web remove dsh-rebooter`. State lives in `$DSH_HOME/rebooter/` and is left in place.
 
-The in-app **Update plugins** actions run `dsh plugin --profile web update --latest`, which updates **every** installed plugin, not only this one. On failure they restore the profile `package.json` / lockfile snapshot and reinstall. **Update DSH** (`update-dsh*`) upgrades the harness install recorded in `layout.json` (git: pull --ff-only + pnpm install, then `build:lib` + `build:web` only when pull brought commits; npm: install `@deepseek-ai/dsh@latest`, which already ships the web dist). It never touches profile plugin deps. If a mutating step fails, the install is rolled back to the pre-update state; `update-*-restart` still brings the service back up afterward.
+The in-app **Update plugins** actions run `dsh plugin --profile web update --latest`, which updates **every** installed plugin, not only this one. On failure they restore the profile `package.json` / lockfile snapshot and reinstall. **Update DSH** (`update-dsh*`) upgrades the harness install recorded in `layout.json` (git: pull --ff-only + pnpm install, then `build:lib` + `build:web` only when pull brought commits, with `DSH_CLIENT_VERSION` and `DSH_CLIENT_COMMIT_HASH` injected so client bundles carry release metadata; npm: install `@deepseek-ai/dsh@latest`, which already ships the web dist). It never touches profile plugin deps. If a mutating step fails, the install is rolled back to the pre-update state; `update-*-restart` still brings the service back up afterward.
 
 ## Publish a version
 
@@ -131,7 +131,7 @@ Before the first run, add a Trusted Publisher on the npm package settings: user 
 node verify.mjs
 ```
 
-**8 suites, 267 assertions**: policy core · runtime · panel · adapter · package · menu · bilingual docs · portability guard.
+**8 suites, 288 assertions**: policy core · runtime · panel · adapter · package · menu · bilingual docs · portability guard.
 
 Scratch files stay in-repo under `.tmp/`, never the system temp directory.
 

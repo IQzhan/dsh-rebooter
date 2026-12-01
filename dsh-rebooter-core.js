@@ -140,6 +140,26 @@ function parseHost(args, fallback = DEFAULT_HOST) {
   return typeof host === 'string' && host.trim().length > 0 ? host.trim() : fallback
 }
 
+const ONE_SHOT_FLAGS = new Set([
+  '--help',
+  '-h',
+  '--version',
+  '-V',
+  '--dump-config',
+  '--dump-default-config',
+  '--dump-config-schema',
+])
+
+function isOneShotArgv(args) {
+  const list = Array.isArray(args) ? args : []
+  return list.some(token => typeof token === 'string' && ONE_SHOT_FLAGS.has(token))
+}
+
+function stripOneShotFlags(args) {
+  const list = Array.isArray(args) ? args : []
+  return list.filter(token => typeof token !== 'string' || !ONE_SHOT_FLAGS.has(token))
+}
+
 function withNoOpen(args) {
   const list = Array.isArray(args) ? args.slice() : []
   if (list.includes('--no-open')) return list
@@ -182,7 +202,7 @@ function captureLaunch(processLike) {
 
 function spawnArgv(layout) {
   const execArgv = Array.isArray(layout?.execArgv) ? layout.execArgv : []
-  const args = withNoOpen(Array.isArray(layout?.args) ? layout.args : [])
+  const args = withNoOpen(stripOneShotFlags(Array.isArray(layout?.args) ? layout.args : []))
   return [...execArgv, ...args]
 }
 
@@ -520,6 +540,7 @@ export {
   isAction,
   isDshUpdateAction,
   isMenuAction,
+  isOneShotArgv,
   isPidAlive,
   isPluginUpdateAction,
   panelPort,
@@ -530,6 +551,7 @@ export {
   shouldOpenUi,
   shouldSkipStart,
   spawnArgv,
+  stripOneShotFlags,
   webIndex,
   withNoOpen,
 }

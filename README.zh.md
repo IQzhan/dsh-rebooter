@@ -48,9 +48,9 @@
 
 这四项从页面窗口操作栏的电源按钮弹出。点选后请求 `/api/dsh-rebooter/action`。菜单里没有开启服务，也没有更新 DSH。
 
-开启服务后由独立的 Node 监督进程常驻：Web 宿主异常退出会拉起下一代，直到你主动 `stop`。开启服务**默认不再**打开浏览器，除非在面板勾选「开启服务时打开界面」（或 CLI 传 `--open`）。关闭服务时会一并关掉界面窗口。窗口上的关闭只关窗口，不停服务。
+开启服务后由独立的 Node 监督进程常驻：Web 宿主异常退出会拉起下一代，直到你主动 `stop`，且仅在连续运行满 30 秒后才清零重启退避。一次性 CLI 调用（`--help`、`-h`、`--version`、`-V`、`--dump-config`）不会改写 `layout.json` 或接管监督进程；宿主重启时也不会反复轮换已接管的监督进程。开启服务**默认不再**打开浏览器，除非在面板勾选「开启服务时打开界面」（或 CLI 传 `--open`）。关闭服务时会一并关掉界面窗口。窗口上的关闭只关窗口，不停服务。
 
-在 Windows 上，无控制台宿主每次短工具调用都会闪一下控制台。由本插件拉起宿主时，会把 `windows-hide-child.cjs` 前置进 `NODE_OPTIONS`，让子进程默认带上 Node 的 `windowsHide`。你在终端自己跑 `dsh web` 时不会注入。
+在 Windows 上，无控制台宿主每次短工具调用都会闪一下控制台。由本插件拉起宿主时，会把 `windows-hide-child.cjs` 前置进 `NODE_OPTIONS`，让子进程默认带上 Node 的 `windowsHide`，且调用 `.cmd`/`.bat` 批处理时会对参数做安全引号转义再交给 `cmd.exe`。你在终端自己跑 `dsh web` 时不会注入。
 
 ## 安装
 
@@ -97,7 +97,7 @@ git pull && node build-rebooter.mjs
 
 卸载：`dsh plugin --profile web remove dsh-rebooter`。状态在 `$DSH_HOME/rebooter/`，想留就留。
 
-菜单里的「更新插件」跑的是 `dsh plugin --profile web update --latest`，会更新**所有**已装插件，不只是本包；失败时还原 profile 的 `package.json` / lockfile 快照并重装。「更新 DSH」（`update-dsh*`）升级 `layout.json` 记录的 harness 安装（git：pull --ff-only + pnpm install，仅当 pull 带来新提交时才 `build:lib` + `build:web`；npm：安装已带 web dist 的 `@deepseek-ai/dsh@latest`），不会改 profile 插件依赖。若可变步骤失败，会回滚到更新前状态；`update-*-restart` 之后仍会拉起服务。
+菜单里的「更新插件」跑的是 `dsh plugin --profile web update --latest`，会更新**所有**已装插件，不只是本包；失败时还原 profile 的 `package.json` / lockfile 快照并重装。「更新 DSH」（`update-dsh*`）升级 `layout.json` 记录的 harness 安装（git：pull --ff-only + pnpm install，仅当 pull 带来新提交时才执行 `build:lib` + `build:web`，并注入 `DSH_CLIENT_VERSION` 与 `DSH_CLIENT_COMMIT_HASH` 让前端产物保留版本元数据；npm：安装已带 web dist 的 `@deepseek-ai/dsh@latest`），不会改 profile 插件依赖。若可变步骤失败，会回滚到更新前状态；`update-*-restart` 之后仍会拉起服务。
 
 ## 发布新版本
 
@@ -131,7 +131,7 @@ node publish-via-actions.mjs 1.0.1
 node verify.mjs
 ```
 
-**8 个套件、267 条断言**：策略核心 · 运行时 · 面板 · 适配层 · 包 · 菜单 · 文档双语同步 · 可移植性守卫。
+**8 个套件、288 条断言**：策略核心 · 运行时 · 面板 · 适配层 · 包 · 菜单 · 文档双语同步 · 可移植性守卫。
 
 测试临时文件写在仓库内 `.tmp/`，不写系统临时目录。
 

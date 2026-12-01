@@ -12,12 +12,12 @@
 import {
   ALL_ACTIONS, DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PROFILE, DSH_PACKAGE, LAYOUT_VERSION, STATE_DIR_NAME,
   availableActions, backoffDelay, captureLaunch, canonicalUrl, classifyHarness, controlPort,
-  defaultPanelPrefs, dshUpdatePlan, gitClientBuildNeeded, gitPullBroughtCommits, idleJob, isAction, isPidAlive, panelPort,
-  parseWebUrl, pluginUpdateArgs, shouldOpenUi, spawnArgv, webIndex, withNoOpen,
+  defaultPanelPrefs, dshUpdatePlan, gitClientBuildNeeded, gitPullBroughtCommits, idleJob, isAction, isOneShotArgv, isPidAlive, panelPort,
+  parseWebUrl, pluginUpdateArgs, shouldOpenUi, spawnArgv, stripOneShotFlags, webIndex, withNoOpen,
 } from './dsh-rebooter-core.js'
 import {
   appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync,
-  readdirSync, realpathSync, rmSync, statSync, writeFileSync,
+  readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -158,8 +158,7 @@ function writeJob(paths, job) {
 function appendJobLog(paths, line) {
   ensureStateDir(paths)
   const text = typeof line === 'string' ? line : String(line)
-  const prev = readText(paths.jobLog)
-  writeText(paths.jobLog, prev === undefined || prev.length === 0 ? `${text}\n` : `${prev}${text}\n`)
+  appendFileSync(paths.jobLog, `${text}\n`, 'utf8')
 }
 
 function beginJob(paths, action, message) {
@@ -371,14 +370,36 @@ function spawnOptions(extra) {
   }
 }
 
+function quoteCmdArg(arg) {
+  const s = String(arg ?? '')
+  if (s.length === 0) return '""'
+  if (!/[\s"]/.test(s)) return s
+  return '"' + s.replace(/(\\*)(")/g, '$1$1\\$2').replace(/(\\+)$/, '$1$1') + '"'
+}
+
 function isWindowsBatch(file) {
-  return process.platform === 'win32' && typeof file === 'string' && /\.(cmd|bat)$/i.test(file)
+  return process.platform === 'win32' && typeof file === 'string' && /\.(cmd|bat)$/i.test(file.replace(/^"|"$/g, ''))
+}
+
+function batchSpawnArgs(file, args = [], options = {}) {
+  const comspec = process.env.ComSpec || 'cmd.exe'
+  const unquoted = String(file ?? '').replace(/^"|"$/g, '')
+  const tail = args.length > 0 ? ' ' + args.map(quoteCmdArg).join(' ') : ''
+  const cmdLine = `""${unquoted}"${tail}"`
+  return {
+    file: comspec,
+    args: ['/d', '/s', '/c', cmdLine],
+    options: {
+      ...options,
+      windowsVerbatimArguments: true,
+    },
+  }
 }
 
 function spawnProcess(file, args, options) {
   if (isWindowsBatch(file)) {
-    const comspec = process.env.ComSpec || 'cmd.exe'
-    return spawn(comspec, ['/d', '/s', '/c', file, ...args], spawnOptions(options))
+    const batch = batchSpawnArgs(file, args, spawnOptions(options))
+    return spawn(batch.file, batch.args, batch.options)
   }
   return spawn(file, args, spawnOptions(options))
 }
@@ -387,13 +408,20 @@ function spawnDetached(file, args, options = {}) {
   // One cross-platform shape: detach from the launcher, inherit no stdio, and
   // on Windows ask for CREATE_NO_WINDOW (`windowsHide`) by default. Pass
   // `windowsHide: false` for real UI processes (Edge/Chrome `--app=`).
-  const child = spawn(file, args, spawnOptions({
+  const extra = spawnOptions({
     cwd: options.cwd,
     env: options.env,
     detached: true,
     stdio: 'ignore',
     windowsHide: options.windowsHide !== false,
-  }))
+  })
+  if (isWindowsBatch(file)) {
+    const batch = batchSpawnArgs(file, args, extra)
+    const child = spawn(batch.file, batch.args, batch.options)
+    child.unref()
+    return child
+  }
+  const child = spawn(file, args, extra)
   child.unref()
   return child
 }
@@ -1041,7 +1069,7 @@ function mergeLayout(paths, captured) {
     ...previous,
     ...captured,
     execArgv: Array.isArray(captured.execArgv) ? captured.execArgv : previous.execArgv ?? [],
-    args: withNoOpen(captured.args ?? previous.args ?? []),
+    args: withNoOpen(stripOneShotFlags(captured.args ?? previous.args ?? [])),
     node: captured.node || previous.node || process.execPath,
     cwd: captured.cwd || previous.cwd || process.cwd(),
     dshHome: captured.dshHome || previous.dshHome || resolveHome(),
@@ -1336,6 +1364,19 @@ async function updatePlugins(paths, layout) {
   }
 }
 
+function gitClientBuildEnv(gitRoot, sha, baseEnv = {}) {
+  const next = { ...baseEnv }
+  const version = readPackageVersion(join(gitRoot, 'package.json'))
+  if (version && !next.DSH_CLIENT_VERSION) {
+    next.DSH_CLIENT_VERSION = version
+  }
+  const shortSha = typeof sha === 'string' ? sha.trim().slice(0, 7).toLowerCase() : ''
+  if (/^[0-9a-f]{7}$/i.test(shortSha) && !next.DSH_CLIENT_COMMIT_HASH) {
+    next.DSH_CLIENT_COMMIT_HASH = shortSha
+  }
+  return next
+}
+
 async function updateDsh(paths, layout) {
   const classified = classifyHarness(layout, harnessFs)
   appendJobLog(paths, `DSH install: ${classified.kind}${classified.npx ? ' (npx)' : ''}`)
@@ -1364,7 +1405,9 @@ async function updateDsh(paths, layout) {
 
   try {
     let pullStdout = ''
+    let buildEnv
     for (const step of plan.steps || []) {
+      let stepEnv = env
       if (step.optionalUnlessNeeded === true) {
         const decision = gitClientBuildNeeded(gitRoot, harnessFs, pullStdout)
         if (!decision.needed) {
@@ -1373,8 +1416,15 @@ async function updateDsh(paths, layout) {
           continue
         }
         appendJobLog(paths, `build needed: ${decision.reason}`)
+        if (plan.kind === 'git') {
+          if (!buildEnv) {
+            const buildSha = await captureGitHead(paths, gitRoot, env).catch(() => preSha)
+            buildEnv = gitClientBuildEnv(gitRoot, buildSha, env)
+          }
+          stepEnv = buildEnv
+        }
       }
-      const result = await runRecipeStep(paths, step, env)
+      const result = await runRecipeStep(paths, step, stepEnv)
       if (step.capturesPull === true) {
         pullStdout = String(result?.stdout ?? '')
         headMoved = gitPullBroughtCommits(pullStdout)
@@ -1430,13 +1480,21 @@ function runLoggedCommand(paths, file, args, options = {}) {
   return new Promise((resolve, reject) => {
     let child
     try {
-      child = spawn(file, args || [], {
+      const extra = {
         cwd: options.cwd || process.cwd(),
         env: options.env || process.env,
         windowsHide: true,
-        shell: options.shell === true,
         stdio: ['ignore', 'pipe', 'pipe'],
-      })
+      }
+      if (isWindowsBatch(file)) {
+        const batch = batchSpawnArgs(file, args || [], extra)
+        child = spawn(batch.file, batch.args, batch.options)
+      } else {
+        child = spawn(file, args || [], {
+          ...extra,
+          shell: options.shell === true,
+        })
+      }
     } catch (error) {
       reject(error)
       return
@@ -1478,7 +1536,6 @@ async function runRecipeStep(paths, step, env) {
   const result = await runLoggedCommand(paths, file, step.args || [], {
     cwd: step.cwd || process.cwd(),
     env,
-    shell: process.platform === 'win32' && /\.cmd$/i.test(file),
     label: step.label || step.tool,
   })
   if (step.expectEmptyStdout === true) {
@@ -1512,12 +1569,17 @@ function refreshLayoutEntry(paths, layout) {
   if (typeof layout.cwd === 'string' && layout.cwd.trim()) roots.push(layout.cwd.trim())
   try {
     const npm = resolveTool('npm', env)
-    const rootRun = spawnSync(npm, ['root', '-g'], {
+    const runOptions = {
       encoding: 'utf8',
       windowsHide: true,
-      shell: process.platform === 'win32' && /\.cmd$/i.test(npm),
       env,
-    })
+    }
+    const rootRun = isWindowsBatch(npm)
+      ? (() => {
+          const batch = batchSpawnArgs(npm, ['root', '-g'], runOptions)
+          return spawnSync(batch.file, batch.args, batch.options)
+        })()
+      : spawnSync(npm, ['root', '-g'], runOptions)
     if (rootRun.status === 0) {
       const globalRoot = String(rootRun.stdout || '').trim()
       if (globalRoot) roots.push(globalRoot)
@@ -1645,13 +1707,21 @@ async function adoptSupervisor(paths, layout, cliFile) {
 
   // Mount races the supervisor's listen(); retry ping before deciding.
   let beforePid = 0
+  let alreadyAdopted = false
   for (let i = 0; i < 30; i++) {
     const before = await sendControl(port, { op: 'ping' }, 1500)
     if (before?.ok) {
       beforePid = Number(before.pid) || 0
+      alreadyAdopted = before.adopted === true
       if (beforePid > 0) break
     }
     await sleep(100)
+  }
+
+  // If a host-owned supervisor is already running, keep it instead of churning
+  // supervisors on every restart (which would reset crash backoff).
+  if (beforePid > 0 && alreadyAdopted) {
+    return true
   }
 
   if (beforePid > 0 || await supervisorAlive(layout)) {
@@ -1673,7 +1743,7 @@ async function adoptSupervisor(paths, layout, cliFile) {
 
   const cli = cliFile || cliPathFromHost()
   const env = envForHost(layout)
-  spawnDetached(process.execPath, [cli, 'supervisor'], {
+  spawnDetached(process.execPath, [cli, 'supervisor', '--adopted'], {
     cwd: layout.cwd || process.cwd(),
     env,
   })
@@ -1882,13 +1952,14 @@ async function runSupervisor(options = {}) {
   const paths = ensureStateDir(statePaths(options.home))
   const layout = resolveLayout(paths, options)
   const port = controlPort(layout.port)
+  const adopted = options.adopted === true
   let stopRequested = existsSync(paths.stopping)
   let leaveHost = false
   let childProc
 
   const server = startControlServer(async (request) => {
     if (request?.op === 'ping') {
-      return { ok: true, pid: process.pid, port: layout.port }
+      return { ok: true, pid: process.pid, port: layout.port, adopted }
     }
     if (request?.op === 'status') {
       return {
@@ -1943,9 +2014,14 @@ async function runSupervisor(options = {}) {
     while (!stopRequested && !existsSync(paths.stopping)) {
       writeText(paths.keepalive, new Date().toISOString())
       const current = readLayout(paths) ?? layout
-      const existingPid = readPidFile(paths.nodePid) || current.nodePid || 0
-      if (pidAlive(existingPid) && existingPid !== process.pid) {
+      const pidFromFile = readPidFile(paths.nodePid)
+      const pidFromLayout = Number(current.nodePid) || 0
+      const existingPid = pidAlive(pidFromFile)
+        ? pidFromFile
+        : (pidAlive(pidFromLayout) ? pidFromLayout : 0)
+      if (existingPid > 0 && existingPid !== process.pid) {
         logSupervisor(paths, `watching existing host pid=${existingPid}`)
+        const watchStart = Date.now()
         while (
           pidAlive(existingPid)
           && !stopRequested
@@ -1953,7 +2029,9 @@ async function runSupervisor(options = {}) {
         ) {
           await sleep(500)
           writeText(paths.keepalive, new Date().toISOString())
+          if (generation > 0 && Date.now() - watchStart >= 30000) generation = 0
         }
+        if (Date.now() - watchStart >= 30000) generation = 0
         if (stopRequested || existsSync(paths.stopping)) break
         logSupervisor(paths, `host pid=${existingPid} exited; restarting`)
       } else if (await isWebListening(current)) {
@@ -1970,8 +2048,8 @@ async function runSupervisor(options = {}) {
         if (stopRequested || existsSync(paths.stopping)) break
       } else {
         try {
+          const startedAt = Date.now()
           childProc = await startHostProcess(paths, current)
-          generation = 0
           logSupervisor(paths, `host started pid=${childProc.pid}`)
           // Poll so `release` can interrupt without waiting for the host to exit.
           while (
@@ -1981,7 +2059,9 @@ async function runSupervisor(options = {}) {
           ) {
             await sleep(500)
             writeText(paths.keepalive, new Date().toISOString())
+            if (generation > 0 && Date.now() - startedAt >= 30000) generation = 0
           }
+          if (Date.now() - startedAt >= 30000) generation = 0
           childProc = undefined
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
@@ -2016,6 +2096,7 @@ async function runSupervisor(options = {}) {
 export {
   adoptSupervisor,
   appendJobLog,
+  batchSpawnArgs,
   beginJob,
   cliPathFromHost,
   desktopCreatedMarker,
@@ -2027,9 +2108,11 @@ export {
   ensureSupervisor,
   envForHost,
   envForOneShot,
+  gitClientBuildEnv,
   installDesktopLauncher,
   installPanelEntry,
   isWebListening,
+  isWindowsBatch,
   isTokenizedWebUrl,
   killPid,
   launcherBody,
@@ -2046,6 +2129,7 @@ export {
   performAction,
   pidAlive,
   probeHttp,
+  quoteCmdArg,
   readJob,
   readLayout,
   readPanelPrefs,

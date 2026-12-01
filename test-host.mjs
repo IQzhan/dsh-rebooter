@@ -126,6 +126,33 @@ check('host replies before dispatching stop/update so the page fetch can finish'
   check('ensure-supervisor reports ok under dry-run', json, { ok: true, supervisor: true })
 }
 
+{
+  const oneShotHome = scratch('host-oneshot-')
+  const prevOneShotHome = process.env.DSH_HOME
+  const prevArgv = process.argv.slice()
+  process.env.DSH_HOME = oneShotHome
+  process.argv = [process.execPath, 'apps/cli/src/bin.ts', 'web', '--help']
+  const oneShotRoutes = []
+  const oneShotRet = plugin.apply({
+    inject: (_deps, callback) => {
+      callback({
+        webServer: { register: (route) => { oneShotRoutes.push(route); return () => {} } },
+        effect: (fn) => fn(),
+      })
+    },
+    effect: (fn) => fn(),
+    get: () => undefined,
+  })
+  check('mountRebooter skips one-shot --help invocations',
+    oneShotRet === undefined
+    && oneShotRoutes.length === 0
+    && !existsSync(join(oneShotHome, 'rebooter', 'layout.json')), true)
+  process.argv = prevArgv
+  if (prevOneShotHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prevOneShotHome
+  cleanup(oneShotHome)
+}
+
 if (previousHome === undefined) delete process.env.DSH_HOME
 else process.env.DSH_HOME = previousHome
 if (previousSupervisor === undefined) delete process.env.DSH_REBOOTER_SUPERVISOR

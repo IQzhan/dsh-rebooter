@@ -12,6 +12,12 @@
  */
 
 function mountRebooter(ctx) {
+  // One-shot CLI queries (`dsh web --help`, `--version`, `--dump-config*`)
+  // mount the profile briefly before exiting; never let them overwrite
+  // layout.json or hijack the running supervisor.
+  if (isOneShotArgv(Array.isArray(process.argv) ? process.argv.slice(1) : [])) {
+    return
+  }
   const paths = ensureStateDir(statePaths(resolveHome(process.env)))
   const layout = mergeLayout(paths, captureLaunch(process))
   logSupervisor(paths, `host mounted pid=${process.pid} port=${layout.port}`)

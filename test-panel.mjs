@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import {
   beginJob, endJob, ensureStateDir, mergeLayout, readJob, statePaths, writePanelPrefs,
 } from './dsh-rebooter-runtime.js'
-import { buildSnapshot, panelPageHtml, windowHostDied } from './dsh-rebooter-panel.js'
+import { buildSnapshot, panelPageHtml, readJobLogTail, windowHostDied } from './dsh-rebooter-panel.js'
 import { availableActions } from './dsh-rebooter-core.js'
 import { cleanup, scratch } from './test-support.mjs'
 
@@ -138,8 +138,28 @@ try {
     panelSource.includes('exchangeBrowserAuth')
     && panelSource.includes('applyAuthCookies')
     && panelSource.includes("createWebview({ url: 'about:blank'"), true)
+  check('app window heals cookie-less auth after load so chat RPCs are not stuck on 401',
+    panelSource.includes('healAppAuthIfNeeded')
+    && panelSource.includes('cookiesAtOpen')
+    && panelSource.includes('app auth heal ok')
+    && panelSource.includes('await sleep(450)'), true)
   check('app window controls are power, min, max, and close on a frameless window',
     panelSource.includes("'power','min','max','close'") && panelSource.includes("setAttribute('aria-haspopup', 'menu')") && panelSource.includes('setWindowIcon') && panelSource.includes('setTaskbarIcon') && panelSource.includes("body?.op === 'close'") && /title: 'DSH'[\s\S]{0,280}decorations: false/.test(panelSource) && panelSource.includes('window.__dshLook') && panelSource.includes('pushAppAppearance') && panelSource.includes("pagePrimary === 'zh' || pagePrimary === 'en'") && panelSource.includes("hasAttribute('data-ds-dark-theme')") && panelSource.includes('#dsh-app-menu p{display:none'), true)
+
+  const tailFile = join(home, 'rebooter', 'tail-test.log')
+  writeFileSync(tailFile, 'alpha\nbeta\ngamma\n', 'utf8')
+  check('readJobLogTail returns small logs untouched', readJobLogTail(tailFile, 1024), 'alpha\nbeta\ngamma\n')
+  const bigLines = Array.from({ length: 40 }, (_, i) => `row-${String(i).padStart(2, '0')}-payload-0123456789`).join('\n') + '\n'
+  writeFileSync(tailFile, bigLines, 'utf8')
+  const tailed = readJobLogTail(tailFile, 180)
+  check('readJobLogTail bounds large logs on a line boundary',
+    tailed.includes('showing last') && tailed.includes('row-39-payload') && !tailed.includes('row-00-payload'), true)
+
+  check('panel avoids re-rendering unchanged logs and overlapping ticks',
+    panelSource.includes('renderedLog !== logTail')
+    && panelSource.includes('if (ticking) return')
+    && panelSource.includes('readJobLogTail(paths.jobLog)')
+    && panelSource.includes('liveLayout()'), true)
 } finally {
   cleanup(home)
 }

@@ -9,12 +9,13 @@ async function runCli(argv = process.argv) {
   const args = argv.slice(2)
   const action = args[0] && !args[0].startsWith('-') ? args[0] : 'start'
   const fromHost = args.includes('--from-host')
+  const adopted = args.includes('--adopted')
   const noOpen = args.includes('--no-open')
   const forceOpen = args.includes('--open')
   const serveOnly = args.includes('--serve')
 
   if (action === 'supervisor') {
-    return runSupervisor({ fromHost })
+    return runSupervisor({ fromHost, adopted })
   }
   if (action === 'panel') {
     return runPanel({ serveOnly, fromHost })
